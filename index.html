@@ -502,6 +502,7 @@
   <div id="listMenuSheet" class="sheet hidden print:hidden" role="dialog" aria-modal="true" aria-label="Mais ações">
     <div class="sheet-backdrop" data-sheet-close></div>
     <div class="sheet-panel">
+      <button type="button" id="exportPassagemBtn" class="sheet-item">Passagem p/ enfermagem (.docx)</button>
       <button type="button" id="resetChecksBtn" class="sheet-item">Resetar dia</button>
       <button type="button" id="exportDataBtn" class="sheet-item">Exportar backup</button>
       <label class="sheet-item cursor-pointer">Importar backup<input type="file" id="importDataInput" class="hidden" accept=".json"></label>
@@ -1038,7 +1039,7 @@
   <script>
     // Nova chave de storage
     const STORAGE_KEY = 'wardBookData_v16';
-    const APP_VERSION = '13'; // = número do cache em sw.js (tests/sw.test.cjs confere)
+    const APP_VERSION = '14'; // = número do cache em sw.js (tests/sw.test.cjs confere)
     const OLD_STORAGE_KEY = 'wardBookData_v14_tasks';
     // Preenchido por loadData quando o dado salvo existe mas não pôde ser lido: { raw, message }.
     // Enquanto estiver preenchido, flushSave não grava — o dado original fica intacto.
@@ -1774,9 +1775,9 @@
       }
     }
 
-    function downloadTextFile(filename, text) {
+    function downloadTextFile(filename, text, mime) {
       // Blob em vez de data: URI — o download via data: abre aba em branco no iOS Safari.
-      const blob = new Blob([text], { type: 'application/json' });
+      const blob = new Blob([text], { type: mime || 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -4178,6 +4179,18 @@ document.getElementById('image-exam-summary').addEventListener('input', (e) => a
         if (e.key === 'Enter') {
             document.getElementById('addNewTaskBtn').click();
         }
+    });
+
+    // Passagem para a enfermagem: .docx editável com os leitos ativos (regras no core).
+    document.getElementById('exportPassagemBtn').addEventListener('click', () => {
+      try {
+        const hoje = todayISO();
+        const itens = PainelCore.passagemEnfermagem(state, hoje);
+        if (!itens.length) { avisar('Nenhum leito ativo para a passagem.'); return; }
+        const bytes = PainelCore.buildPassagemDocx(itens, hoje.split('-').reverse().join('/'));
+        downloadTextFile(`passagem_enfermagem_${hoje}.docx`, bytes,
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      } catch (e) { showConfirm(`Erro ao gerar a passagem: ${e.message}`, () => {}, "Erro", 'perigo', 'Entendi'); }
     });
 
     // Backup (Importar/Exportar)
