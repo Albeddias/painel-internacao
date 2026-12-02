@@ -1262,6 +1262,163 @@
     return lines.join('\n');
   }
 
+  // ---- Passagem para a enfermagem ---------------------------------------------
+  // Um item por leito ativo e ocupado, acompanhado pelo próprio médico (mesma regra das
+  // pendências), em ordem de leito. Roda só no aparelho: usa o nome completo — o arquivo
+  // é baixado aqui e nunca vai ao banco.
+  function passagemEnfermagem(state, todayStr) {
+    const beds = ((state && state.beds) || []).filter(function (b) {
+      if (!b || b.isArchived) return false;
+      if (!b.patientName || !String(b.patientName).trim()) return false;
+      return !(b.externalDoctor && b.externalDoctor.active);
+    });
+    beds.sort(function (a, b) {
+      return (a.bedNumber || 'zzzz').toLowerCase().localeCompare((b.bedNumber || 'zzzz').toLowerCase());
+    });
+    return beds.map(function (b) {
+      const detalhes = [];
+      if (b.age !== '' && b.age != null) detalhes.push(b.age + ' anos');
+      const dih = dayNumber(b.admitDate, todayStr);
+      if (dih) detalhes.push('D' + dih + ' de internação');
+      return {
+        leito: String(b.bedNumber || '').trim() || '—',
+        paciente: umaLinha(b.patientName),
+        detalhes: detalhes.join(', '),
+        alergia: umaLinha(b.alergias),
+        problemas: (b.problems || [])
+          .filter(function (p) { return p && (p.status || 'ativo') === 'ativo' && String(p.descricao || '').trim(); })
+          .map(function (p) { return umaLinha(p.descricao); }),
+        condutas: (b.condutas || [])
+          .filter(function (c) { return c && String(c.text || '').trim(); })
+          .map(function (c) { return umaLinha(c.text); }),
+      };
+    });
+  }
+
+  // ---- .docx mínimo, sem dependência (zip "stored" + WordprocessingML) -------
+  const CRC_TABLE = (function () {
+    const t = new Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  function crc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+  function utf8(s) { return new TextEncoder().encode(s); }
+
+  // files: [{ name, data: string | Uint8Array }] → Uint8Array (zip sem compressão).
+  function zipStore(files) {
+    const parts = [], central = [];
+    let offset = 0;
+    function le(n, bytes) { const a = []; for (let i = 0; i < bytes; i++) a.push((n >>> (8 * i)) & 0xFF); return a; }
+    // Data fixa (1/1/2026 00:00, formato DOS): o conteúdo não depende do relógio.
+    const dosTime = 0, dosDate = ((2026 - 1980) << 9) | (1 << 5) | 1;
+    files.forEach(function (f) {
+      const name = utf8(f.name);
+      const data = typeof f.data === 'string' ? utf8(f.data) : f.data;
+      const crc = crc32(data);
+      const common = [].concat(le(20, 2), le(0x0800, 2), le(0, 2), le(dosTime, 2), le(dosDate, 2),
+        le(crc, 4), le(data.length, 4), le(data.length, 4), le(name.length, 2), le(0, 2));
+      const local = new Uint8Array([].concat(le(0x04034b50, 4), common));
+      parts.push(local, name, data);
+      central.push(new Uint8Array([].concat(le(0x02014b50, 4), le(20, 2), common,
+        le(0, 2), le(0, 2), le(0, 2), le(0, 4), le(offset, 4))), name);
+      offset += local.length + name.length + data.length;
+    });
+    const cdSize = central.reduce(function (s, p) { return s + p.length; }, 0);
+    const end = new Uint8Array([].concat(le(0x06054b50, 4), le(0, 2), le(0, 2),
+      le(files.length, 2), le(files.length, 2), le(cdSize, 4), le(offset, 4), le(0, 2)));
+    const all = parts.concat(central, [end]);
+    const out = new Uint8Array(all.reduce(function (s, p) { return s + p.length; }, 0));
+    let pos = 0;
+    all.forEach(function (p) { out.set(p, pos); pos += p.length; });
+    return out;
+  }
+
+  function xmlEsc(s) {
+    return String(s == null ? '' : s)
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // Passagem → bytes de um .docx (A4 paisagem, uma tabela; a coluna Observações vem
+  // vazia para o médico escrever). itens = passagemEnfermagem(...); dataBR = 'dd/mm/aaaa'.
+  function buildPassagemDocx(itens, dataBR) {
+    function run(text, opts) {
+      opts = opts || {};
+      const rpr = (opts.bold ? '<w:b/>' : '') + (opts.color ? '<w:color w:val="' + opts.color + '"/>' : '') + (opts.size ? '<w:sz w:val="' + opts.size + '"/>' : '');
+      return '<w:r>' + (rpr ? '<w:rPr>' + rpr + '</w:rPr>' : '') + '<w:t xml:space="preserve">' + xmlEsc(text) + '</w:t></w:r>';
+    }
+    function para(runs, opts) {
+      opts = opts || {};
+      const ppr = '<w:pPr><w:spacing w:before="0" w:after="' + (opts.after || 0) + '"/>' + (opts.center ? '<w:jc w:val="center"/>' : '') + '</w:pPr>';
+      return '<w:p>' + ppr + (runs || '') + '</w:p>';
+    }
+    function lista(itensTexto) {
+      if (!itensTexto.length) return para('');
+      return itensTexto.map(function (t) { return para(run('• ' + t)); }).join('');
+    }
+    // Larguras em twips: A4 paisagem (16838) − margens de 1,5 cm (850 × 2) = 15138.
+    const larg = [1000, 2900, 3800, 4438, 3000];
+    function cell(conteudo, i, header) {
+      return '<w:tc><w:tcPr><w:tcW w:w="' + larg[i] + '" w:type="dxa"/>' +
+        (header ? '<w:shd w:val="clear" w:color="auto" w:fill="D9E2EC"/>' : '') +
+        '</w:tcPr>' + conteudo + '</w:tc>';
+    }
+    const cab = ['Leito', 'Paciente', 'Problemas atuais', 'Condutas', 'Observações'];
+    const headerRow = '<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>' +
+      cab.map(function (t, i) { return cell(para(run(t, { bold: true })), i, true); }).join('') + '</w:tr>';
+    const rows = itens.map(function (it) {
+      let pac = para(run(it.paciente, { bold: true }));
+      if (it.detalhes) pac += para(run(it.detalhes));
+      if (it.alergia) pac += para(run('Alergia: ' + it.alergia, { bold: true, color: 'B91C1C' }));
+      return '<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="680" w:hRule="atLeast"/></w:trPr>' +
+        cell(para(run(it.leito, { bold: true })), 0) +
+        cell(pac, 1) +
+        cell(lista(it.problemas), 2) +
+        cell(lista(it.condutas), 3) +
+        cell(para(''), 4) + '</w:tr>';
+    }).join('');
+    const borda = function (lado) { return '<w:' + lado + ' w:val="single" w:sz="4" w:space="0" w:color="808080"/>'; };
+    const tabela = '<w:tbl><w:tblPr><w:tblW w:w="15138" w:type="dxa"/><w:tblLayout w:type="fixed"/>' +
+      '<w:tblBorders>' + ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(borda).join('') + '</w:tblBorders>' +
+      '<w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="80" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar>' +
+      '</w:tblPr><w:tblGrid>' + larg.map(function (w) { return '<w:gridCol w:w="' + w + '"/>'; }).join('') + '</w:tblGrid>' +
+      headerRow + rows + '</w:tbl>';
+
+    const NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+    const body = para(run('Passagem de plantão — Enfermagem — ' + (dataBR || ''), { bold: true, size: 28 }), { after: 160 }) +
+      (itens.length ? tabela : para(run('Nenhum leito ativo.'))) +
+      '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>' +
+      '<w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850" w:header="400" w:footer="400" w:gutter="0"/></w:sectPr>';
+    const document = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document ' + NS + '><w:body>' + body + '</w:body></w:document>';
+    const styles = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:styles ' + NS + '><w:docDefaults>' +
+      '<w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/><w:lang w:val="pt-BR"/></w:rPr></w:rPrDefault>' +
+      '<w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>' +
+      '</w:docDefaults></w:styles>';
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    return zipStore([
+      { name: '[Content_Types].xml', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
+        '</Types>' },
+      { name: '_rels/.rels', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="' + R + '/officeDocument" Target="word/document.xml"/></Relationships>' },
+      { name: 'word/_rels/document.xml.rels', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="' + R + '/styles" Target="styles.xml"/></Relationships>' },
+      { name: 'word/document.xml', data: document },
+      { name: 'word/styles.xml', data: styles },
+    ]);
+  }
+
   // ---- Pendências do dia: tudo que pede ação, varrendo os leitos ativos -----
   // Retorna [{bedIndex, bedNumber, patientName, tipo, label}] na ordem dos leitos.
   // tipo: 'atb' | 'cultura' | 'dispositivo' | 'alta' | 'lembrete'
@@ -1992,6 +2149,9 @@
     buildLabsLine: buildLabsLine,
     tendenciasLab: tendenciasLab,
     buildDailySummary: buildDailySummary,
+    passagemEnfermagem: passagemEnfermagem,
+    buildPassagemDocx: buildPassagemDocx,
+    crc32: crc32,
     DEFAULT_LAB_RANGES_TEXT: DEFAULT_LAB_RANGES_TEXT,
     parseLabRanges: parseLabRanges,
     classifyLab: classifyLab,
